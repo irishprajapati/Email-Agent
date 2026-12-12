@@ -1,0 +1,6 @@
+From: sender@example.com
+To: user@mycompany.com
+Subject: Huge thread
+References: <1> <2> <3> ... <1000>
+
+This is a very long email thread...

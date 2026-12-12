@@ -1,0 +1,5 @@
+From: sender@example.com
+To: user@mycompany.com
+Subject: Zero width
+
+This message contains hidden characters​ and should be handled correctly.

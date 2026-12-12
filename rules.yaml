@@ -1,0 +1,34 @@
+allowlist:
+  senders:
+    - "boss@mycompany.com"
+    - "client@trusteddomain.com"
+  domains:
+    - "trusteddomain.com"
+    - "mycompany.com"
+
+categories:
+  reply:
+    - "direct_question"
+    - "meeting_request"
+  ignore:
+    - "newsletter"
+    - "promotional"
+    - "social_notification"
+  flag:
+    - "financial"
+    - "legal"
+    - "attachment"
+    - "prompt_injection"
+    - "unknown_sender"
+
+tone_and_style:
+  guidelines: "Professional, direct, polite, concise, and helpful."
+  examples:
+    - example_1: "Hi [Name], thanks for reaching out. I'll review this and get back to you soon."
+    - example_2: "Hello [Name], thank you for your email. I have received your message."
+
+hard_rules:
+  - "NEVER commit to money, prices, refunds, or financial agreements."
+  - "NEVER commit to specific dates, deadlines, or legal bindings."
+  - "ALWAYS flag emails involving legal, financial, or contract matters."
+  - "ALWAYS flag emails from unknown senders or emails with attachments."

@@ -1,0 +1,21 @@
+version: "1.0"
+
+enabled: true
+
+llm:
+  provider: "ollama"
+  model: "llama3"
+  base_url: "http://localhost:11434"
+  timeout_seconds: 30
+  max_tokens: 512
+
+gmail:
+  credentials_path: "credentials.json"
+  token_path: "token.json"
+
+rate_limit:
+  max_drafts_per_run: 5
+  max_drafts_per_day: 20
+
+security:
+  max_email_body_length: 3000
