@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import pytest
 from google.oauth2.credentials import Credentials
 from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request
 from email_agent.auth import (
     get_gmail_credentials,
     SCOPES,
@@ -187,14 +188,10 @@ class TestGetGmailCredentials:
         mock_creds.refresh_token = "refresh_token_123"
         mock_creds.scopes = SCOPES
 
-        # Track the Request object passed to refresh
-        captured_request = {}
-
         def refresh_side_effect(request):
-            captured_request['request'] = request
+            # Simulate in-place credential update, including valid=True
             mock_creds.valid = True
             mock_creds.expired = False
-            # Simulate token update
             mock_creds.token = "new_access_token"
             mock_creds.expiry = None
 
@@ -212,11 +209,34 @@ class TestGetGmailCredentials:
 
             assert creds == mock_creds
             assert mock_creds.valid is True
-            assert mock_creds.refresh.call_count == 1
-            # Verify refresh was called with a Request object
-            args, _ = mock_creds.refresh.call_args
-            assert args[0] is mock_request_instance
+            # Assert refresh() was called exactly once with the expected Request object
+            mock_creds.refresh.assert_called_once_with(mock_request_instance)
             assert mock_write.called
+
+    # Scenario 3b: Refresh failure with RefreshError
+    def test_refresh_failure_raises_refresh_error(self):
+        """Refresh failure with RefreshError should trigger re-authorization attempt."""
+        mock_creds = MagicMock(spec=Credentials)
+        mock_creds.valid = False
+        mock_creds.expired = True
+        mock_creds.refresh_token = "refresh_token_123"
+        mock_creds.scopes = SCOPES
+        mock_creds.refresh.side_effect = RefreshError("Failed to refresh")
+
+        # Mock re-auth failure to check that old token is untouched if re-auth also fails
+        with patch("email_agent.auth.Credentials.from_authorized_user_file", return_value=mock_creds), \
+             patch("email_agent.auth.Request"), \
+             patch("pathlib.Path.exists", return_value=True), \
+             patch("email_agent.auth.InstalledAppFlow") as mock_flow_class, \
+             patch("email_agent.auth._write_token_file_securely") as mock_write:
+
+            mock_flow = mock_flow_class.from_client_secrets_file.return_value
+            mock_flow.run_local_server.side_effect = Exception("Re-auth failed")
+
+            with pytest.raises(Exception, match="Re-auth failed"):
+                get_gmail_credentials(Path("creds.json"), Path("token.json"))
+
+            assert not mock_write.called
 
     # Scenario 4: Expired credentials with failed refresh (RefreshError)
     def test_expired_credentials_failed_refresh(self):
@@ -377,7 +397,7 @@ class TestGetGmailCredentials:
             with pytest.raises(Exception, match="User cancelled"):
                 get_gmail_credentials(Path("creds.json"), Path("token.json"))
 
-    # Scenario 11 strengthened: Failed reauthorization with real filesystem
+    # Scenario 10 strengthened: Failed reauthorization with real filesystem
     def test_failed_reauthorization_preserves_token_file_contents(self, tmp_path):
         """Failed re-authorization should leave the existing token file unchanged."""
         token_path = tmp_path / "token.json"
@@ -389,6 +409,8 @@ class TestGetGmailCredentials:
         # Create existing token file with known content
         original_token_content = '{"access_token": "original_token", "refresh_token": "refresh_123", "scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}'
         token_path.write_text(original_token_content)
+        # Set file to 0600
+        token_path.chmod(0o600)
 
         # Mock old credentials (read-only)
         mock_old_creds = MagicMock(spec=Credentials)
@@ -409,25 +431,8 @@ class TestGetGmailCredentials:
             assert token_path.exists()
             actual_content = token_path.read_text(encoding="utf-8")
             assert actual_content == original_token_content, "Token file should be unchanged after failed re-auth"
-
-    # Scenario 10: New credentials with insufficient scopes
-    def test_new_credentials_insufficient_scopes_raises_error(self):
-        """New credentials missing required scopes should raise RuntimeError."""
-        mock_creds = MagicMock(spec=Credentials)
-        mock_creds.valid = True
-        mock_creds.scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
-
-        with patch("email_agent.auth.Credentials.from_authorized_user_file", return_value=mock_creds), \
-             patch("email_agent.auth.InstalledAppFlow") as mock_flow_class, \
-             patch("pathlib.Path.exists", return_value=True):
-
-            mock_flow = mock_flow_class.from_client_secrets_file.return_value
-            new_creds = MagicMock(spec=Credentials)
-            new_creds.scopes = ["https://www.googleapis.com/auth/gmail.readonly"]  # Missing compose
-            mock_flow.run_local_server.return_value = new_creds
-
-            with pytest.raises(RuntimeError, match="required scopes"):
-                get_gmail_credentials(Path("creds.json"), Path("token.json"))
+            # Verify permissions are still 0600
+            assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
 
     # Scenario 11: Old token preserved after failed reauthorization
     def test_old_token_not_overwritten_on_failed_auth(self):
@@ -527,3 +532,22 @@ class TestGetGmailCredentials:
             # Verify new credentials have both scopes
             assert creds == new_creds
             assert mock_write.called
+
+    # Scenario 15: Insufficient scopes error
+    def test_new_credentials_insufficient_scopes_raises_error(self):
+        """New credentials missing required scopes should raise RuntimeError."""
+        mock_creds = MagicMock(spec=Credentials)
+        mock_creds.valid = True
+        mock_creds.scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
+
+        with patch("email_agent.auth.Credentials.from_authorized_user_file", return_value=mock_creds), \
+             patch("email_agent.auth.InstalledAppFlow") as mock_flow_class, \
+             patch("pathlib.Path.exists", return_value=True):
+
+            mock_flow = mock_flow_class.from_client_secrets_file.return_value
+            new_creds = MagicMock(spec=Credentials)
+            new_creds.scopes = ["https://www.googleapis.com/auth/gmail.readonly"]  # Missing compose
+            mock_flow.run_local_server.return_value = new_creds
+
+            with pytest.raises(RuntimeError, match="required scopes"):
+                get_gmail_credentials(Path("creds.json"), Path("token.json"))
