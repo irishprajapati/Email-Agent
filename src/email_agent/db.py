@@ -15,6 +15,13 @@ def get_connection(db_path: Optional[Path] = None) -> sqlite3.Connection:
     return conn
 
 
+# Draft state machine states
+STATE_PENDING = "pending"
+STATE_CREATING = "creating"
+STATE_CREATED = "created"
+STATE_FAILED = "failed"
+
+
 def init_db(db_path: Optional[Path] = None) -> None:
     """Initialize SQLite tables for idempotency and audit logging."""
     with get_connection(db_path) as conn:
@@ -25,7 +32,8 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 message_id TEXT PRIMARY KEY,
                 processed_at TEXT NOT NULL,
                 action TEXT NOT NULL,
-                draft_id TEXT
+                draft_id TEXT,
+                status TEXT
             )
             """
         )
@@ -40,6 +48,57 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 confidence REAL NOT NULL,
                 reasons TEXT NOT NULL,
                 model_used TEXT NOT NULL
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drafts (
+                draft_id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                raw_message_id TEXT,
+                subject TEXT,
+                to_address TEXT
+            )
+            """
+        )
+        conn.commit()
+
+
+def init_drafts_schema(db_path: Optional[Path] = None) -> None:
+    """Migration: add status column to processed_messages and create drafts table.
+
+    Safe to run multiple times. Existing databases without the `status` column
+    get it added; databases that already have it are unchanged.
+    """
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+
+        # Add status column to processed_messages if missing
+        cursor.execute("PRAGMA table_info(processed_messages)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "status" not in columns:
+            cursor.execute(
+                "ALTER TABLE processed_messages ADD COLUMN status TEXT"
+            )
+
+        # Create drafts table if missing
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drafts (
+                draft_id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                raw_message_id TEXT,
+                subject TEXT,
+                to_address TEXT
             )
             """
         )
@@ -66,10 +125,41 @@ def mark_message_processed(
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT OR REPLACE INTO processed_messages (message_id, processed_at, action, draft_id)
-            VALUES (?, ?, ?, ?)
+            INSERT OR REPLACE INTO processed_messages (message_id, processed_at, action, draft_id, status)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (message_id, now, action, draft_id),
+            (message_id, now, action, draft_id, "processed"),
+        )
+        conn.commit()
+
+
+def get_message_status(message_id: str, db_path: Optional[Path] = None) -> Optional[str]:
+    """Return the current status for a message, or None if not tracked."""
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT status FROM processed_messages WHERE message_id = ?", (message_id,)
+        )
+        row = cursor.fetchone()
+        return row["status"] if row else None
+
+
+def set_message_status(
+    message_id: str,
+    status: str,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Update the status for an existing processed message row."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE processed_messages
+            SET status = ?, processed_at = ?
+            WHERE message_id = ?
+            """,
+            (status, now, message_id),
         )
         conn.commit()
 
