@@ -7,11 +7,12 @@ import typer
 from typing_extensions import Annotated
 
 from email_agent.config import get_config
-from email_agent.db import init_db, is_message_processed, mark_message_processed, log_audit, get_audit_logs
+from email_agent.db import init_db, init_drafts_schema
+from email_agent.draft_service import DraftService
+from email_agent.draft_repository import DraftRepository
 from email_agent.auth import get_gmail_credentials
-from email_agent.parser import parse_gmail_payload, parse_eml_bytes
-from email_agent.security import sanitize_email_for_llm
 from email_agent.llm import create_llm_client, LLMClient, LLMAnalysisResult
+from email_agent.gmail_adapter import GmailApiAdapter
 from email_agent.models import ParsedEmail
 
 app = typer.Typer(add_completion=False)
@@ -157,12 +158,14 @@ def summarize():
 @app.command()
 def draft():
     """Create Gmail drafts for emails needing replies.
-    Dry-run by default. Use --apply to actually create drafts.
+    Dry-run by default. The --apply flag actually creates drafts;
+    without it, a preview is shown and no drafts are persisted.
     """
     typer.echo("📝 Draft mode: Creating Gmail drafts for reply actions...")
 
-    # Initialize database
+    # Initialize database and draft schema
     init_db()
+    init_drafts_schema()
 
     # Get Gmail credentials
     try:
@@ -180,6 +183,38 @@ def draft():
         typer.echo(f"❌ Failed to build Gmail service: {e}")
         raise typer.Exit(1)
 
+    # Create GmailAdapter and DraftRepository for DI
+    adapter = GmailApiAdapter(service)
+    repo = DraftRepository(db_path=config.db_path if hasattr(config, 'db_path') else None)
+
+    # Initialize LLM client
+    try:
+        llm_client: LLMClient = create_llm_client(
+            provider=config.llm_provider,
+            model=config.llm_model,
+            base_url=config.llm_base_url,
+        )
+    except ValueError as e:
+        typer.echo(f"❌ LLM configuration error: {e}")
+        raise typer.Exit(1)
+
+    # Initialize DraftService with DI
+    user_email = getattr(config, 'user_email', None)
+    if user_email is None:
+        # Fetch user email from Gmail profile
+        try:
+            profile = service.users().getProfile(userId="me").execute()
+            user_email = profile.get("emailAddress") or profile.get("gmailId") or "me@example.com"
+        except Exception:
+            user_email = "me@example.com"
+
+    draft_service = DraftService(
+        gmail_adapter=adapter,
+        draft_repo=repo,
+        llm_client=llm_client,
+        user_email=user_email,
+    )
+
     # Fetch unread messages
     try:
         results = service.users().messages().list(
@@ -196,36 +231,13 @@ def draft():
         typer.echo("📭 No unread emails found.")
         return
 
-    # Initialize LLM client
-    try:
-        llm_client: LLMClient = create_llm_client(
-            provider=config.llm_provider,
-            model=config.llm_model,
-            base_url=config.llm_base_url,
-        )
-    except ValueError as e:
-        typer.echo(f"❌ LLM configuration error: {e}")
-        raise typer.Exit(1)
-
-    # Rate limit check
-    from email_agent.db import get_connection
-
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT COUNT(*) FROM processed_messages WHERE action = 'reply'"
-        )
-        reply_count = cursor.fetchone()[0]
-
-    typer.echo(f"📊 Already had {reply_count} reply drafts this session.")
-
     # Process each message
     drafts_created = 0
     for msg_summary in messages:
         message_id = msg_summary["id"]
 
-        # Idempotency check
-        if is_message_processed(message_id):
+        # Idempotency check using DraftRepository
+        if draft_service.draft_repo.is_message_processed(message_id):
             typer.echo(f"⏭️  Already processed: {message_id[:20]}...")
             continue
 
@@ -262,7 +274,6 @@ def draft():
                 )
 
             # Hard rules: always flag legal/financial/attachment emails
-            hard_rules = config.hard_rules
             if any(keyword in parsed.body_plain.lower() for keyword in [
                 "money", "refund", "payment", "legal", "contract", "attachment"
             ]):
@@ -275,74 +286,55 @@ def draft():
                 )
 
             # Idempotency: never process twice
-            if is_message_processed(message_id):
+            if draft_service.draft_repo.is_message_processed(message_id):
                 continue
 
-            # Only create drafts for action = reply
-            if analysis.action == "reply":
-                # Compute recipient from original sender (code controls this, not LLM)
-                recipient = parsed.sender_email
-                reply_to = parsed.reply_to or parsed.sender_email
+            # Only create drafts for reply actions using DraftService
+            result = draft_service.create_draft(parsed, analysis, user_email=user_email)
 
-                # Build draft
-                draft_body = f"""Subject: Re: {parsed.subject}
-
-{analysis.reply_text}
-
----
-
-Drafted with AI assistance
-
-Original message from: {parsed.sender}
-Date: {parsed.date}
-
-"""
-
-                # Create Gmail draft with proper threading
-                draft = {
-                    "message": {
-                        "threadId": parsed.thread_id,
-                        "headers": [
-                            {"name": "To", "value": recipient},
-                            {"name": "In-Reply-To", "value": reply_to} if reply_to else {},
-                            {"name": "References", "value": parsed.in_reply_to or ""},
-                        ],
-                        "body": draft_body,
-                    }
-                }
-
-                # If --apply flag, actually create the draft
-                # Otherwise, show preview
+            # Handle the result
+            if result.status == "created":
+                drafts_created += 1
                 typer.echo(f"\n📧 Message: {parsed.subject}")
                 typer.echo(f"   From: {parsed.sender_email}")
-                typer.echo(f"   Draft reply preview:")
-                typer.echo(f"   {analysis.reply_text[:150]}...")
-                typer.echo(f"   → Would set To: {recipient}")
-                typer.echo(f"   → Would set In-Reply-To: {reply_to}")
-                typer.echo(f"   → Would set threadId: {parsed.thread_id}")
-
-                # For now, just preview; actual creation requires --apply
-                if typer.get_confirmation(
-                    "Apply and create this draft? (y/n): ",
-                    default=False,
-                ):
-                    try:
-                        created = service.users().messages().drafts().create(
-                            userId="me",
-                            body=draft,
-                        ).execute()
-                        drafts_created += 1
-                        typer.echo(f"   ✅ Draft created: {created.get('id', 'unknown')[:20]}...")
-                    except Exception as e:
-                        typer.echo(f"   ❌ Failed to create draft: {e}")
-                else:
-                    typer.echo(f"   ⏭️  Skipped draft creation (preview only)")
-
-            else:
-                typer.echo(f"⏭️  Message {message_id[:10]}...: action={analysis.action.value}, not creating draft")
-
-            # Mark as processed
-            mark_message_processed(message_id, analysis.action.value)
+                typer.echo(f"   ✅ Draft created successfully (operation_id: {result.operation_id})")
+                # Mark the message as processed with "created" status
+                draft_service.draft_repo.mark_message_processed(
+                    message_id=message_id,
+                    action="reply",
+                    draft_id=result.operation_id,
+                )
+            elif result.status == "skipped":
+                reason = result.error or "Not a reply action"
+                typer.echo(f"\n📧 Message: {parsed.subject}")
+                typer.echo(f"   From: {parsed.sender_email}")
+                typer.echo(f"   ⏭️  Skipped: {reason}")
+                draft_service.draft_repo.mark_message_processed(
+                    message_id=message_id,
+                    action="reply",
+                    draft_id=result.operation_id,
+                )
+            elif result.status == "failed":
+                drafts_created += 0
+                typer.echo(f"\n📧 Message: {parsed.subject}")
+                typer.echo(f"   From: {parsed.sender_email}")
+                typer.echo(f"   ❌ Draft creation failed: {result.error}")
+                draft_service.draft_repo.mark_message_processed(
+                    message_id=message_id,
+                    action="reply_failed",
+                    draft_id=result.operation_id,
+                )
+            elif result.status == "uncertain":
+                drafts_created += 0
+                typer.echo(f"\n📧 Message: {parsed.subject}")
+                typer.echo(f"   From: {parsed.sender_email}")
+                typer.echo(f"   ⚠️  Draft marked UNCERTAIN (may have been created): {result.error}")
+                # Mark as uncertain without overwriting the draft status
+                draft_service.draft_repo.mark_message_processed(
+                    message_id=message_id,
+                    action="reply_uncertain",
+                    draft_id=result.operation_id,
+                )
 
         except Exception as e:
             typer.echo(f"❌ Error processing message {message_id}: {e}")
@@ -350,6 +342,73 @@ Date: {parsed.date}
             traceback.print_exc()
 
     typer.echo(f"\n✅ Draft mode complete. Drafts created: {drafts_created}")
+
+
+@app.command()
+def reconcile():
+    """Run DraftReconciliationService on stale CREATING/UNCERTAIN drafts.
+
+    Recovers drafts that may have been left in an intermediate state
+    due to crashes, timeouts, or ambiguous Gmail errors.
+    """
+    typer.echo("🔄 Running draft reconciliation...")
+
+    # Initialize database and draft schema
+    init_db()
+    init_drafts_schema()
+
+    # Get Gmail credentials
+    try:
+        creds = get_gmail_credentials(config.gmail_credentials_path, config.gmail_token_path)
+    except FileNotFoundError as e:
+        typer.echo(f"❌ {e}")
+        raise typer.Exit(1)
+
+    # Build Gmail API service
+    from googleapiclient.discovery import build
+
+    try:
+        service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    except Exception as e:
+        typer.echo(f"❌ Failed to build Gmail service: {e}")
+        raise typer.Exit(1)
+
+    # Create GmailAdapter and DraftRepository
+    adapter = GmailApiAdapter(service)
+    repo = DraftRepository(db_path=config.db_path if hasattr(config, 'db_path') else None)
+
+    # Initialize reconciliation service
+    user_email = getattr(config, 'user_email', None)
+    if user_email is None:
+        try:
+            profile = service.users().getProfile(userId="me").execute()
+            user_email = profile.get("emailAddress") or profile.get("gmailId") or "me@example.com"
+        except Exception:
+            user_email = "me@example.com"
+
+    from email_agent.draft_reconciliation import DraftReconciliationService
+    reconciliation_service = DraftReconciliationService(
+        draft_repo=repo,
+        gmail_adapter=adapter,
+        user_id="me",
+    )
+
+    # Run reconciliation
+    results = reconciliation_service.reconcile_stale()
+    stale_count = len(results)
+
+    typer.echo(f"\n✅ Reconciliation complete. Recovered {stale_count} stale draft records.")
+
+    # Summary
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT status, COUNT(*) FROM drafts GROUP BY status"
+        )
+        rows = cursor.fetchall()
+        typer.echo("📊 Current drafts state:")
+        for status, count in rows:
+            typer.echo(f"   {status}: {count}")
 
 
 @app.command()
